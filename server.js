@@ -9,6 +9,25 @@ const port = Number(process.env.PORT) || 3000;
 
 app.use(cors());
 
+// Keep one compact access record per API request. Query strings and client IPs
+// are omitted so searches and connection details aren't copied into logs.
+app.use('/api', (req, res, next) => {
+  const startedAt = Date.now();
+  res.on('finish', () => {
+    const record = {
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      durationMs: Date.now() - startedAt,
+    };
+    const line = JSON.stringify(record);
+    if (res.statusCode >= 500) console.error('[api-request-failed]', line);
+    else if (res.statusCode >= 400) console.warn('[api-request-warning]', line);
+    else console.info('[api-request]', line);
+  });
+  next();
+});
+
 // Browser-only failures (React routes, lazy imports, uncaught errors) are
 // reported here so they appear in PM2 logs alongside server errors.
 const clientErrorCounts = new Map();
@@ -23,9 +42,19 @@ app.post('/api/client-errors', express.json({ limit: '8kb' }), (req, res) => {
   if (originHost && originHost !== req.get('host')) {
     return res.sendStatus(403);
   }
-  const { id, time, kind, version, path, name, message, stack } = req.body ?? {};
+  const {
+    id,
+    time,
+    kind,
+    version,
+    path,
+    name,
+    message,
+    stack,
+    context,
+  } = req.body ?? {};
   if (
-    !['route', 'window', 'promise', 'preload'].includes(kind) ||
+    !['route', 'window', 'promise', 'preload', 'api', 'storage'].includes(kind) ||
     typeof message !== 'string' || !message || message.length > 1000 ||
     typeof path !== 'string' || !path.startsWith('/') || path.length > 300
   ) {
@@ -42,6 +71,24 @@ app.post('/api/client-errors', express.json({ limit: '8kb' }), (req, res) => {
   clientErrorCounts.set(client, count);
   if (clientErrorCounts.size > 1000) clientErrorCounts.clear();
 
+  const safeContext =
+    context && typeof context === 'object' && !Array.isArray(context)
+      ? Object.fromEntries(
+          Object.entries(context)
+            .filter(
+              ([key, value]) =>
+                /^[a-zA-Z]+$/.test(key) &&
+                (typeof value === 'string' ||
+                  typeof value === 'number' ||
+                  value === null),
+            )
+            .slice(0, 10)
+            .map(([key, value]) => [
+              key,
+              typeof value === 'string' ? value.slice(0, 200) : value,
+            ]),
+        )
+      : undefined;
   console.error('[client-error]', JSON.stringify({
     id: typeof id === 'string' ? id.slice(0, 100) : '',
     time: typeof time === 'string' ? time.slice(0, 40) : '',
@@ -51,6 +98,7 @@ app.post('/api/client-errors', express.json({ limit: '8kb' }), (req, res) => {
     name: typeof name === 'string' ? name.slice(0, 80) : '',
     message,
     stack: typeof stack === 'string' ? stack.slice(0, 3000) : '',
+    context: safeContext,
   }));
   return res.sendStatus(204);
 });
@@ -122,7 +170,14 @@ app.get('/api/video/multiembed', async (req, res) => {
 
     return res.redirect(302, parsedPlayerUrl.href);
   } catch (err) {
-    console.error('MultiEmbed resolver failed:', err);
+    console.error('[video-resolver-failed]', JSON.stringify({
+      route: '/api/video/multiembed',
+      error: {
+        name: err instanceof Error ? err.name : 'UnknownError',
+        message: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      },
+    }));
     return res.status(502).send('MultiEmbed player is unavailable');
   } finally {
     clearTimeout(timeout);
@@ -133,8 +188,6 @@ app.get(
   '/api/video/tv/:series_id/:season_number/:episode_number',
   async (req, res) => {
     const { series_id, season_number, episode_number } = req.params;
-    console.log(series_id, season_number, episode_number);
-
     try {
       const response = await fetch(
         `https://vidsrc.xyz/embed/tv/${series_id}/${season_number}-${episode_number}`,
@@ -153,7 +206,17 @@ app.get(
         res.status(404).json({ error: 'Iframe not found' });
       }
     } catch (err) {
-      console.log(err);
+      console.error('[video-fetch-failed]', JSON.stringify({
+        route: '/api/video/tv/:series_id/:season_number/:episode_number',
+        seriesId: series_id,
+        season: season_number,
+        episode: episode_number,
+        error: {
+          name: err instanceof Error ? err.name : 'UnknownError',
+          message: err instanceof Error ? err.message : String(err),
+          stack: err instanceof Error ? err.stack : undefined,
+        },
+      }));
       res.status(500).json({ error: err.message });
     }
   }
@@ -319,8 +382,6 @@ app.get(
 
 app.get('/api/video/movie/:movie_id', async (req, res) => {
   const { movie_id } = req.params;
-  console.log(movie_id);
-
   let doc;
   try {
     try {
@@ -332,7 +393,15 @@ app.get('/api/video/movie/:movie_id', async (req, res) => {
       );
       doc = await response.text();
     } catch (err) {
-      console.log(err);
+      console.error('[video-fetch-failed]', JSON.stringify({
+        route: '/api/video/movie/:movie_id',
+        movieId: movie_id,
+        error: {
+          name: err instanceof Error ? err.name : 'UnknownError',
+          message: err instanceof Error ? err.message : String(err),
+          stack: err instanceof Error ? err.stack : undefined,
+        },
+      }));
       res.status(502).json({ error: 'Unable to fetch movie embed' });
       return;
     }
@@ -347,7 +416,15 @@ app.get('/api/video/movie/:movie_id', async (req, res) => {
       res.status(404).json({ error: 'Iframe not found' });
     }
   } catch (err) {
-    console.log(err);
+    console.error('[video-route-failed]', JSON.stringify({
+      route: '/api/video/movie/:movie_id',
+      movieId: movie_id,
+      error: {
+        name: err instanceof Error ? err.name : 'UnknownError',
+        message: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      },
+    }));
     res.status(500).json({ error: 'Something went wrong' });
   }
 });
@@ -404,6 +481,20 @@ app.get('/api/video/movie/:movie_id', async (req, res) => {
 //   }
 // });
 
+app.use((err, req, res, _next) => {
+  console.error('[api-unhandled-error]', JSON.stringify({
+    method: req.method,
+    path: req.path,
+    error: {
+      name: err instanceof Error ? err.name : 'UnknownError',
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    },
+  }));
+  if (res.headersSent) return;
+  return res.status(500).json({ error: 'Internal server error' });
+});
+
 app.listen(port, () => {
-  console.log(`Server is running on port ${port}`);
+  console.info('[server-started]', JSON.stringify({ port, environment: process.env.NODE_ENV ?? 'development' }));
 });
